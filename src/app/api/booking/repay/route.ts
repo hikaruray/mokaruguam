@@ -1,5 +1,5 @@
 import { loadRepayable } from "@/lib/repay";
-import { setBookingAuthorization } from "@/lib/store";
+import { setBookingAuthorization, refLabel } from "@/lib/store";
 import {
   authorizeOrder,
   voidAuthorization,
@@ -10,6 +10,12 @@ import { sendMail } from "@/lib/email";
 import { reauthorizedEmail, reauthorizedOwnerEmail } from "@/lib/booking-emails";
 import { rateLimit, clientIp } from "@/lib/spam";
 import { CONTACT_EMAIL } from "@/lib/config";
+import {
+  reportPaymentFailure,
+  describePaypalError,
+  moneyAfterAuthorizeError,
+  type MoneyState,
+} from "@/lib/payment-alert";
 
 // Finalises a re-authorisation: the guest has approved the replacement order in
 // PayPal, and this turns it into a hold and attaches it to the booking.
@@ -62,6 +68,21 @@ export async function POST(request: Request) {
   const { booking, amount } = check;
   let authorizationId: string;
 
+  // The same alert the first request sends (see lib/payment-alert.ts).
+  const alert = (reason: string, money: MoneyState, holdId?: string) =>
+    reportPaymentFailure({
+      stage: "お支払いのやり直し（仮押さえ）",
+      reason,
+      money,
+      guest: booking,
+      ref: refLabel(booking),
+      ip: clientIp(request),
+      orderId,
+      authorizationId: holdId,
+      userAgent: request.headers.get("user-agent"),
+    });
+  let askedForHold = false;
+
   try {
     // Same verification as the original request: the approved order must carry
     // the amount this server computed, so a tampered order cannot be authorised
@@ -71,18 +92,31 @@ export async function POST(request: Request) {
     };
     const orderValue = Number(order.purchase_units?.[0]?.amount?.value ?? "0");
     if (orderValue.toFixed(2) !== amount.toFixed(2)) {
+      const reported = await alert(
+        `PayPal の注文金額（$${orderValue.toFixed(2)}）が当社の計算（$${amount.toFixed(2)}）と一致しません`,
+        "none",
+      );
       return Response.json(
-        { error: "金額が一致しません。もう一度お試しください。" },
+        { error: "金額が一致しません。もう一度お試しください。", reported },
         { status: 400 },
       );
     }
 
+    askedForHold = true;
     const result = await authorizeOrder(orderId);
     // Only CREATED is a hold. DENIED and the other states are not, and calling
     // them one would restart the arrangement on a card that never agreed.
     if (result.status !== "CREATED") {
+      const reported = await alert(
+        result.status === "PENDING"
+          ? "PayPal がお支払いを審査中です（PENDING）。お預かりはまだ成立していません"
+          : `カードの承認が下りませんでした（${result.status}）`,
+        result.status === "PENDING" ? "unknown" : "none",
+        result.authorizationId,
+      );
       return Response.json(
         {
+          reported,
           error:
             "カードの承認が完了しませんでした。別のカードでお試しいただくか、カード発行会社へご確認ください。",
         },
@@ -92,8 +126,12 @@ export async function POST(request: Request) {
     authorizationId = result.authorizationId;
   } catch (err) {
     console.error("PayPal re-authorize failed:", err);
+    const reported = await alert(
+      describePaypalError(err),
+      askedForHold ? moneyAfterAuthorizeError(err) : "none",
+    );
     return Response.json(
-      { error: "決済の確定に失敗しました。時間をおいて再度お試しください。" },
+      { error: "決済の確定に失敗しました。時間をおいて再度お試しください。", reported },
       { status: 502 },
     );
   }
@@ -112,13 +150,20 @@ export async function POST(request: Request) {
     // Same compensating action as the original request path: a hold we cannot
     // record is a hold nobody will ever capture or release, so release it now
     // rather than leave the guest's money held against nothing.
+    let released = false;
     try {
       await voidAuthorization(authorizationId);
+      released = true;
     } catch (voidErr) {
       console.error("Failed to void unrecorded re-authorisation:", voidErr);
     }
+    const reported = await alert(
+      "カードのお預かりはできましたが、保存できませんでした（データベースの障害の可能性）",
+      released ? "released" : "stuck",
+      authorizationId,
+    );
     return Response.json(
-      { error: "お手続きを保存できませんでした。時間をおいて再度お試しください。" },
+      { error: "お手続きを保存できませんでした。時間をおいて再度お試しください。", reported },
       { status: 503 },
     );
   }

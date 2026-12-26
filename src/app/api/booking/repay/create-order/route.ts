@@ -1,6 +1,11 @@
 import { loadRepayable } from "@/lib/repay";
 import { createAuthorizeOrder } from "@/lib/paypal";
 import { rateLimit, clientIp } from "@/lib/spam";
+import { refLabel } from "@/lib/store";
+import {
+  reportPaymentFailure,
+  describePaypalError,
+} from "@/lib/payment-alert";
 
 // Creates the REPLACEMENT PayPal order (intent=AUTHORIZE) for a booking whose
 // first hold died before the table could be confirmed.
@@ -58,8 +63,17 @@ export async function POST(request: Request) {
     return Response.json({ id: order.id, amount: check.amount });
   } catch (err) {
     console.error("PayPal repay create-order failed:", err);
+    const reported = await reportPaymentFailure({
+      stage: "お支払いのやり直し（PayPal の注文作成）",
+      reason: describePaypalError(err),
+      money: "none",
+      guest: check.booking,
+      ref: refLabel(check.booking),
+      ip: clientIp(request),
+      userAgent: request.headers.get("user-agent"),
+    });
     return Response.json(
-      { error: "決済の準備に失敗しました。時間をおいて再度お試しください。" },
+      { error: "決済の準備に失敗しました。時間をおいて再度お試しください。", reported },
       { status: 502 },
     );
   }

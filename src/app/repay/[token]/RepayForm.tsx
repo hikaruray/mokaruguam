@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import PaypalCheckout from "@/components/PaypalCheckout";
 import { PAYPAL_ENABLED } from "@/lib/config";
+import { sendPaymentFailure, type FailureStage } from "@/lib/report-payment-failure";
 
 type State = "idle" | "saving" | "done" | "error";
 
@@ -23,8 +24,19 @@ export default function RepayForm({
   const feeLabel = isArrange ? "代行料" : "手配料";
   const [state, setState] = useState<State>("idle");
   const [error, setError] = useState("");
+  // Same meaning as in BookingForm: the server already told the owner.
+  const alerted = useRef(false);
+
+  const reportFailure = useCallback(
+    (stage: FailureStage, detail?: unknown, orderId?: string) => {
+      if (stage === "paypal" && alerted.current) return;
+      sendPaymentFailure(stage, { token }, detail, orderId);
+    },
+    [token],
+  );
 
   const createOrder = useCallback(async (): Promise<string> => {
+    alerted.current = false;
     const res = await fetch("/api/booking/repay/create-order", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -32,6 +44,7 @@ export default function RepayForm({
     });
     const data = await res.json();
     if (!res.ok || !data.id) {
+      alerted.current = Boolean(data.reported);
       throw new Error(data.error || "order failed");
     }
     return data.id as string;
@@ -58,15 +71,17 @@ export default function RepayForm({
               "お手続きを完了できませんでした。時間をおいて再度お試しください。",
           );
           setState("error");
+          if (!data.reported) reportFailure("submit", data.error, paypalOrderId);
           return;
         }
         setState("done");
-      } catch {
+      } catch (err) {
         setError("通信エラーが発生しました。時間をおいて再度お試しください。");
         setState("error");
+        reportFailure("submit", err, paypalOrderId);
       }
     },
-    [token],
+    [token, reportFailure],
   );
 
   if (state === "done") {
@@ -110,6 +125,7 @@ export default function RepayForm({
             setError(message);
             setState("error");
           }}
+          onFailure={reportFailure}
         />
       </div>
       {state === "saving" && (

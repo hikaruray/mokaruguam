@@ -57,6 +57,9 @@ export interface PaypalCheckoutProps {
   // Buyer approved; hand the order id back to the parent to finalize.
   onApproved: (orderId: string) => void;
   onError: (message: string) => void;
+  // For the owner's alert, not for the guest: which step failed and PayPal's own
+  // words, which onError deliberately does not show.
+  onFailure?: (stage: "load" | "paypal" | "cancel", detail?: unknown) => void;
 }
 
 // Renders Advanced Card Fields (buyer needs no PayPal account) when eligible,
@@ -65,6 +68,7 @@ export default function PaypalCheckout({
   createOrder,
   onApproved,
   onError,
+  onFailure,
 }: PaypalCheckoutProps) {
   const cardWrapRef = useRef<HTMLDivElement>(null);
   const buttonsRef = useRef<HTMLDivElement>(null);
@@ -116,7 +120,13 @@ export default function PaypalCheckout({
             .Buttons({
               createOrder: () => createOrder(),
               onApprove: (data: { orderID: string }) => onApproved(data.orderID),
-              onError: () => onError("決済処理でエラーが発生しました。"),
+              onError: (err: unknown) => {
+                onError("決済処理でエラーが発生しました。");
+                onFailure?.("paypal", err);
+              },
+              // Closing the window is also what a guest does after PayPal has
+              // refused their card inside it, and this is the only trace of that.
+              onCancel: () => onFailure?.("cancel"),
             })
             .render(buttonsRef.current);
           if (!cancelled) setMode("buttons");
@@ -127,13 +137,14 @@ export default function PaypalCheckout({
         if (!cancelled) {
           setMode("failed");
           onError("決済の読み込みに失敗しました。");
+          onFailure?.("load", err);
         }
       });
 
     return () => {
       cancelled = true;
     };
-    // createOrder/onApproved/onError are stable from the parent (useCallback).
+    // createOrder/onApproved/onError/onFailure are stable from the parent (useCallback).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

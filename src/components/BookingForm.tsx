@@ -12,8 +12,23 @@ import {
 import { PAYPAL_ENABLED, CONTACT_EMAIL } from "@/lib/config";
 import { partnerNoticeFor } from "@/lib/partners";
 import PaypalCheckout from "./PaypalCheckout";
+import { sendPaymentFailure, type FailureStage } from "@/lib/report-payment-failure";
 
 type State = "idle" | "sending" | "sent" | "error";
+
+// What the owner needs to write back to a guest whose payment failed.
+function contactOf(v: FormValues) {
+  return {
+    requestType: v.requestType,
+    name: v.name,
+    email: v.email,
+    phone: v.phone,
+    partnerName: v.partnerName,
+    preferredDate: v.preferredDate,
+    guests: v.guests,
+  };
+}
+
 // One form, three paths (design §7; arrange added 2026-10-19). The kind of request is chosen first and
 // everything downstream branches on it:
 //
@@ -97,6 +112,18 @@ export default function BookingForm() {
   const [arrangePattern, setArrangePattern] = useState<string>("A");
   const [arrangeAccepted, setArrangeAccepted] = useState(false);
   const savedValues = useRef<FormValues | null>(null);
+  // True once the server has alerted the owner about the order it could not
+  // create: PayPal then raises onError for the same failure.
+  const alerted = useRef(false);
+
+  const reportFailure = useCallback(
+    (stage: FailureStage, detail?: unknown, orderId?: string) => {
+      const v = savedValues.current;
+      if (stage === "paypal" && alerted.current) return;
+      sendPaymentFailure(stage, v ? contactOf(v) : {}, detail, orderId);
+    },
+    [],
+  );
 
   // Arriving from a partner's page on /plans: prefill what they came to book.
   //
@@ -220,6 +247,9 @@ export default function BookingForm() {
         if (!res.ok) {
           setError(data.error || "送信に失敗しました。時間をおいて再度お試しください。");
           setState("error");
+          if (paypalOrderId && !data.reported) {
+            reportFailure("submit", data.error, paypalOrderId);
+          }
           return;
         }
         setPaid(Boolean(data.authorized));
@@ -228,12 +258,14 @@ export default function BookingForm() {
         setSentType(values.requestType);
         trackBookingRequest(values, data);
         setState("sent");
-      } catch {
+      } catch (err) {
         setError("通信エラーが発生しました。時間をおいて再度お試しください。");
         setState("error");
+        // The request may well have arrived; only the answer is missing.
+        if (paypalOrderId) reportFailure("submit", err, paypalOrderId);
       }
     },
-    [],
+    [reportFailure],
   );
 
   function onSubmit(e: React.FormEvent<HTMLFormElement>) {
@@ -255,6 +287,7 @@ export default function BookingForm() {
   const createOrder = useCallback(async (): Promise<string> => {
     const v = savedValues.current;
     if (!v) throw new Error("no form values");
+    alerted.current = false;
     const res = await fetch("/api/paypal/create-order", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -262,10 +295,12 @@ export default function BookingForm() {
         requestType: v.requestType,
         guests: v.guests,
         tourDate: v.tourDate,
+        contact: contactOf(v),
       }),
     });
     const data = await res.json();
     if (!res.ok || !data.id) {
+      alerted.current = Boolean(data.reported);
       throw new Error(data.error || "order failed");
     }
     return data.id as string;
@@ -415,6 +450,7 @@ export default function BookingForm() {
             createOrder={createOrder}
             onApproved={onApproved}
             onError={onPaypalError}
+            onFailure={reportFailure}
           />
         </div>
 

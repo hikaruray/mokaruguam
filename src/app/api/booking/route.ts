@@ -17,6 +17,12 @@ import {
 } from "@/lib/paypal";
 import { cancelUrl } from "@/lib/cancel-token";
 import { isBot, validateBooking, rateLimit, clientIp } from "@/lib/spam";
+import {
+  reportPaymentFailure,
+  describePaypalError,
+  moneyAfterAuthorizeError,
+  type MoneyState,
+} from "@/lib/payment-alert";
 
 // Receives a booking REQUEST.
 //
@@ -236,6 +242,25 @@ export async function POST(request: Request) {
   } = {};
   let authorizedAmount: number | null = null;
 
+  // Every way out below that leaves a guest without a hold also tells the owner
+  // (2026-12-26). `reported` goes back to the browser so it does not repeat it.
+  const alert = (
+    reason: string,
+    money: MoneyState,
+    stage = "カードのお預かり（仮押さえ）",
+    authorizationId?: string,
+  ) =>
+    reportPaymentFailure({
+      stage,
+      reason,
+      money,
+      guest: { ...body, requestType, partnerName },
+      ip: clientIp(request),
+      orderId: body.paypalOrderId,
+      authorizationId,
+      userAgent: request.headers.get("user-agent"),
+    });
+
   if (body.paypalOrderId && isPaypalConfigured()) {
     // Must be the SAME function the create-order route used. If the two ever
     // disagree, the equality check below rejects every order the browser just
@@ -252,6 +277,8 @@ export async function POST(request: Request) {
         { status: 400 },
       );
     }
+    // Until PayPal is asked for the hold, a failure cannot have placed one.
+    let askedForHold = false;
     try {
       // Verify the approved order's amount matches our server-computed price,
       // so a tampered order can't be authorized at the wrong amount.
@@ -260,18 +287,34 @@ export async function POST(request: Request) {
       };
       const orderValue = Number(order.purchase_units?.[0]?.amount?.value ?? "0");
       if (orderValue.toFixed(2) !== calc.amount.toFixed(2)) {
+        const reported = await alert(
+          `PayPal の注文金額（$${orderValue.toFixed(2)}）が当社の計算（$${calc.amount.toFixed(2)}）と一致しません`,
+          "none",
+        );
         return Response.json(
-          { error: "金額が一致しません。もう一度お試しください。" },
+          { error: "金額が一致しません。もう一度お試しください。", reported },
           { status: 400 },
         );
       }
+      askedForHold = true;
       const { authorizationId, status } = await authorizeOrder(body.paypalOrderId);
       // Only a CREATED authorization is a real hold. PayPal can return DENIED
       // (card/risk declined — including self-payments) or other non-hold states;
       // in that case do NOT save a "held" booking or tell the customer it's held.
       if (status !== "CREATED") {
+        // PENDING is PayPal still deciding: it can turn into a real hold later,
+        // with no booking behind it.
+        const reported = await alert(
+          status === "PENDING"
+            ? "PayPal がお支払いを審査中です（PENDING）。依頼は受け付けていません"
+            : `カードの承認が下りませんでした（${status}）`,
+          status === "PENDING" ? "unknown" : "none",
+          undefined,
+          authorizationId,
+        );
         return Response.json(
           {
+            reported,
             error:
               "カードの承認が完了しませんでした。別のカードでお試しいただくか、カード発行会社へご確認ください。",
           },
@@ -290,8 +333,12 @@ export async function POST(request: Request) {
       authorizedAmount = calc.amount;
     } catch (err) {
       console.error("PayPal authorize failed:", err);
+      const reported = await alert(
+        describePaypalError(err),
+        askedForHold ? moneyAfterAuthorizeError(err) : "none",
+      );
       return Response.json(
-        { error: "決済の確定に失敗しました。時間をおいて再度お試しください。" },
+        { error: "決済の確定に失敗しました。時間をおいて再度お試しください。", reported },
         { status: 502 },
       );
     }
@@ -317,15 +364,26 @@ export async function POST(request: Request) {
   if (isPaidRequest(requestType) && !paymentFields.paypalAuthorizationId) {
     if (!isPaypalConfigured()) {
       // Not the guest's fault — say so, and do not imply their card failed.
+      const reported = await alert(
+        "🔴 サイトの PayPal 設定（鍵）が入っていません。すべてのお客様が支払えない状態です",
+        "none",
+      );
       return Response.json(
         {
+          reported,
           error: `ただいま${REQUEST_TYPE_LABEL[requestType]}を受け付けられません。お手数ですが ${CONTACT_EMAIL} までご連絡ください。`,
         },
         { status: 503 },
       );
     }
+    // Our own form cannot get here unless the browser half of the PayPal
+    // settings is missing — it then skips the payment step altogether.
+    const reported = await alert(
+      "お支払いの情報が付いていない依頼が届きました（決済欄が表示されていない可能性があります）",
+      "none",
+    );
     return Response.json(
-      { error: "お支払い情報を確認できませんでした。お手数ですが、もう一度お試しください。" },
+      { error: "お支払い情報を確認できませんでした。お手数ですが、もう一度お試しください。", reported },
       { status: 402 },
     );
   }
@@ -361,9 +419,12 @@ export async function POST(request: Request) {
     // Compensating action: if we already placed a hold on the card above but
     // couldn't save the booking, release the hold so the customer isn't left
     // with an orphaned authorization (money held with no booking on record).
+    let reported = false;
     if (paymentFields.paypalAuthorizationId) {
+      let released = false;
       try {
         await voidAuthorization(paymentFields.paypalAuthorizationId);
+        released = true;
         console.error(
           "Voided orphaned authorization after save failure:",
           paymentFields.paypalAuthorizationId,
@@ -373,9 +434,15 @@ export async function POST(request: Request) {
         // it can be reconciled manually.
         console.error("Failed to void orphaned authorization:", voidErr);
       }
+      reported = await alert(
+        "カードのお預かりはできましたが、依頼を保存できませんでした（データベースの障害の可能性）",
+        released ? "released" : "stuck",
+        "依頼の保存",
+        paymentFields.paypalAuthorizationId,
+      );
     }
     return Response.json(
-      { error: "送信できませんでした。時間をおいて再度お試しください。" },
+      { error: "送信できませんでした。時間をおいて再度お試しください。", reported },
       { status: 503 },
     );
   }

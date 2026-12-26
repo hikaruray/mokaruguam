@@ -1,6 +1,11 @@
 import { amountForRequest } from "@/lib/pricing";
 import { createAuthorizeOrder, isPaypalConfigured } from "@/lib/paypal";
 import { rateLimit, clientIp } from "@/lib/spam";
+import {
+  reportPaymentFailure,
+  describePaypalError,
+  type AlertGuest,
+} from "@/lib/payment-alert";
 
 // Creates a PayPal order (intent=AUTHORIZE) for a request that involves money.
 //
@@ -14,13 +19,6 @@ import { rateLimit, clientIp } from "@/lib/spam";
 // arranging a partner tour costs the guest nothing, so reaching this route on
 // that path is a bug and must fail rather than invent an amount.
 export async function POST(request: Request) {
-  if (!isPaypalConfigured()) {
-    return Response.json(
-      { error: "オンライン決済は現在ご利用いただけません。" },
-      { status: 503 },
-    );
-  }
-
   // Throttle order creation per IP (each order is a PayPal API call).
   if (!rateLimit(`create-order:${clientIp(request)}`)) {
     return Response.json(
@@ -34,11 +32,38 @@ export async function POST(request: Request) {
     planId?: string;
     guests?: number;
     tourDate?: string;
+    // Who is trying to pay. Not used to make the order and not stored — only
+    // to tell the owner whom to write to when the order cannot be made.
+    contact?: AlertGuest;
   };
   try {
     body = await request.json();
   } catch {
     return Response.json({ error: "Invalid request." }, { status: 400 });
+  }
+
+  const alert = (reason: string) =>
+    reportPaymentFailure({
+      stage: "お支払いの準備（PayPal の注文作成）",
+      reason,
+      money: "none",
+      guest: {
+        ...body.contact,
+        requestType: body.requestType,
+        guests: body.guests,
+      },
+      ip: clientIp(request),
+      userAgent: request.headers.get("user-agent"),
+    });
+
+  if (!isPaypalConfigured()) {
+    const reported = await alert(
+      "🔴 サイトの PayPal 設定（鍵）が入っていません。すべてのお客様が支払えない状態です",
+    );
+    return Response.json(
+      { error: "オンライン決済は現在ご利用いただけません。", reported },
+      { status: 503 },
+    );
   }
 
   const calc = amountForRequest(
@@ -71,8 +96,9 @@ export async function POST(request: Request) {
     });
   } catch (err) {
     console.error("PayPal create-order failed:", err);
+    const reported = await alert(describePaypalError(err));
     return Response.json(
-      { error: "決済の準備に失敗しました。時間をおいて再度お試しください。" },
+      { error: "決済の準備に失敗しました。時間をおいて再度お試しください。", reported },
       { status: 502 },
     );
   }

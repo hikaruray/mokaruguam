@@ -76,8 +76,14 @@ process.env.CANCEL_TOKEN_SECRET = "gate-check-secret";
 type StubCall = { url: string; body: string };
 const calls: StubCall[] = [];
 let stubReply: ((url: string) => Response) | null = null;
+// Set only by the block that reads the mails: Resend then "accepts" them here.
+let mailbox: ((mail: unknown) => void) | null = null;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = String(input);
+  if (mailbox && url === "https://api.resend.com/emails") {
+    mailbox(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ id: "mail-stub" }), { status: 200 });
+  }
   if (!stubReply) {
     throw new Error(`check:gates allows no network access: ${url}`);
   }
@@ -1731,6 +1737,217 @@ console.log("\n--- Arrange: the non-partner tour enquiry, $25 (2026-10-19) ---")
     /arrangeAccepted:\s*isArrange \? arrangeAccepted : false/.test(formSource),
     "the form sends the guest's tick, not a constant",
     "readForm() fills arrangeAccepted from the checkbox",
+  );
+}
+
+console.log("\n--- A payment that does not go through reaches the owner (2026-12-26) ---");
+
+// A guest told us the payment system was down and we had no trace of it. These
+// run the real routes with PayPal answering badly, and read the mail that
+// Resend is asked to send. Each guest has their own address because the alert
+// is de-duplicated per address.
+{
+  const { rename, mkdir, rmdir } = await import("node:fs/promises");
+  const { POST: orderPost } = await import("@/app/api/paypal/create-order/route");
+  const { POST: failedPost } = await import("@/app/api/payment-failed/route");
+  type Mail = { to: string | string[]; subject: string; text: string; reply_to?: string | string[] };
+  const isAlert = (m: Mail) => m.subject.includes("決済");
+  const json = (o: unknown, status = 200) => new Response(JSON.stringify(o), { status });
+  const order = json.bind(null, { id: "O", status: "APPROVED", purchase_units: [{ amount: { value: "10.00" } }] });
+  const authorized = (status: string) =>
+    json({ purchase_units: [{ payments: { authorizations: [{ id: "AUTH-T", status }] } }] }, 201);
+  const refused = (issue: string, status = 422) =>
+    json({ name: "UNPROCESSABLE_ENTITY", details: [{ issue }] }, status);
+
+  let mails: Mail[] = [];
+  mailbox = (m) => mails.push(m as Mail);
+  process.env.RESEND_API_KEY = "re_check_gates_not_a_key";
+  const request = (who: string, over: Record<string, unknown> = {}) =>
+    bookingPost(
+      post("http://localhost/api/booking", {
+        ...baseRequest,
+        email: `${who}@example.invalid`,
+        requestType: "restaurant",
+        partnerName: "Proa",
+        fallbackChoice: "cancel",
+        paypalOrderId: `ORDER-${who}`,
+        ...over,
+      }),
+    );
+  // PayPal says the order is fine and then answers the authorize call with `reply`.
+  const onAuthorize = (reply: () => Response) => (url: string) =>
+    url.endsWith("/authorize") ? reply() : order();
+
+  try {
+    // Order creation fails.
+    stubReply = () => refused("PAYEE_ACCOUNT_RESTRICTED");
+    const contact = { name: "検証 太郎", email: "order@example.invalid", phone: "090-1", partnerName: "Proa" };
+    const makeOrder = () =>
+      orderPost(post("http://localhost/api/paypal/create-order", { requestType: "restaurant", guests: 2, contact }));
+    const o1 = await makeOrder();
+    const o1Body = await o1.json();
+    check(
+      o1.status === 502 && o1Body.reported === true && mails.length === 1 && isAlert(mails[0]) &&
+        mails[0].text.includes("制限がかかっています") && mails[0].text.includes("PAYEE_ACCOUNT_RESTRICTED"),
+      "order creation refused -> owner is mailed, with PayPal's reason",
+      `HTTP ${o1.status}, reported=${o1Body.reported}, ${mails.length} mail(s)`,
+    );
+    check(
+      String(mails[0]?.to) === "tour@mokaruguam.com" && String(mails[0]?.reply_to) === "order@example.invalid" &&
+        mails[0].text.includes("検証 太郎") && mails[0].text.includes("発生していません"),
+      "and it names the guest, replies to them, and says no money is held",
+      `to ${mails[0]?.to}, reply-to ${mails[0]?.reply_to}`,
+    );
+    await makeOrder();
+    check(mails.length === 1, "pressing the button again does not mail again", `${mails.length} mail(s)`);
+
+    // The hold: every way it can fail, and what each says about the money.
+    for (const [who, reply, status, words] of [
+      ["denied", () => authorized("DENIED"), 402, ["DENIED", "発生していません"]],
+      ["pending", () => authorized("PENDING"), 402, ["審査中", "成立している可能性", "AUTH-T"]],
+      ["declined", () => refused("INSTRUMENT_DECLINED"), 502, ["カードを断りました", "発生していません"]],
+      ["already", () => refused("ORDER_ALREADY_AUTHORIZED"), 502, ["成立している可能性"]],
+      ["paypal500", () => refused("INTERNAL_ERROR", 500), 502, ["成立している可能性"]],
+      ["timeout", () => { throw new Error("socket hang up"); }, 502, ["応答がありません", "成立している可能性"]],
+    ] as [string, () => Response, number, string[]][]) {
+      mails = [];
+      stubReply = onAuthorize(reply);
+      const res = await request(who);
+      const data = await res.json();
+      check(
+        res.status === status && data.reported === true && mails.length === 1 && isAlert(mails[0]) &&
+          words.every((w) => mails[0].text.includes(w)) && mails[0].text.includes(`ORDER-${who}`),
+        `hold ${who} -> mailed, money line correct`,
+        `HTTP ${res.status}, ${mails.length} mail(s), ${mails[0]?.subject ?? "-"}`,
+      );
+    }
+
+    // PayPal never got as far as the hold, so a dead connection here is not
+    // "maybe held".
+    mails = [];
+    stubReply = () => { throw new Error("socket hang up"); };
+    await request("unread");
+    check(
+      mails.length === 1 && mails[0].text.includes("発生していません") && !mails[0].text.includes("可能性があります"),
+      "order could not even be read -> says nothing is held",
+      mails[0]?.subject ?? "(no mail)",
+    );
+
+    // The hold worked and the row did not save. A directory where the file goes
+    // makes the write fail for real.
+    for (const [who, voidReply, words] of [
+      ["released", () => new Response(null, { status: 204 }), ["自動で解除しました"]],
+      ["stuck", () => refused("INTERNAL_ERROR", 500), ["お預かりが残っています", "AUTH-T"]],
+    ] as [string, () => Response, string[]][]) {
+      mails = [];
+      stubReply = (url) =>
+        url.endsWith("/void") ? voidReply() : url.endsWith("/authorize") ? authorized("CREATED") : order();
+      await rename(".data/db.json", ".data/db.keep");
+      await mkdir(".data/db.json");
+      let status = 0;
+      try {
+        status = (await request(who)).status;
+      } finally {
+        await rmdir(".data/db.json");
+        await rename(".data/db.keep", ".data/db.json");
+      }
+      check(
+        status === 503 && mails.length === 1 && words.every((w) => mails[0].text.includes(w)),
+        `held but not saved, void ${who} -> mailed`,
+        `HTTP ${status}, ${mails.length} mail(s), ${mails[0]?.subject ?? "-"}`,
+      );
+    }
+
+    // A success must stay silent, or the alert means nothing.
+    mails = [];
+    stubReply = onAuthorize(() => authorized("CREATED"));
+    const good = await request("good");
+    check(
+      good.status === 200 && mails.length === 2 && !mails.some(isAlert),
+      "a payment that works sends the usual two mails and no alert",
+      `HTTP ${good.status}, ${mails.map((m) => m.subject).join(" | ")}`,
+    );
+
+    // /repay, where the booking already exists.
+    const waiting = await seed({
+      requestType: "restaurant", partnerName: "Proa", amount: 10, email: "repay@example.invalid",
+    });
+    mails = [];
+    stubReply = onAuthorize(() => refused("INSTRUMENT_DECLINED"));
+    const rp = await repayPost(
+      post("http://localhost/api/booking/repay", { token: makeRepayToken(waiting.id), paypalOrderId: "ORDER-RP" }),
+    );
+    check(
+      rp.status === 502 && mails.length === 1 && mails[0].text.includes("やり直し") && mails[0].text.includes("受付番号"),
+      "/repay hold refused -> mailed with the reference number",
+      `HTTP ${rp.status}, ${mails.length} mail(s)`,
+    );
+    mails = [];
+    stubReply = () => refused("INTERNAL_ERROR", 500);
+    const ro = await repayOrderPost(
+      post("http://localhost/api/booking/repay/create-order", { token: makeRepayToken(waiting.id) }),
+    );
+    check(ro.status === 502 && mails.length === 1, "/repay order refused -> mailed", `HTTP ${ro.status}, ${mails.length} mail(s)`);
+
+    // The browser's reports.
+    const browser = async (body: unknown) => {
+      mails = [];
+      const res = await failedPost(post("http://localhost/api/payment-failed", body));
+      return res.status;
+    };
+    await browser({ stage: "cancel", name: "検証", email: "cancel@example.invalid", requestType: "restaurant" });
+    check(
+      mails.length === 1 && mails[0].subject.startsWith("【決済が中断されました】") && mails[0].text.includes("区別できません"),
+      "PayPal window closed -> mailed as an interruption, not as an error",
+      mails[0]?.subject ?? "(no mail)",
+    );
+    await browser({ stage: "load", email: "load@example.invalid", detail: "PayPal SDK failed to load" });
+    check(mails.length === 1 && mails[0].text.includes("SDK failed to load"), "buttons did not load -> mailed", mails[0]?.subject ?? "(no mail)");
+    await browser({ stage: "submit", email: "submit@example.invalid", orderId: "ORDER-S" });
+    check(mails.length === 1 && mails[0].text.includes("成立している可能性"), "approved but no answer -> says to check PayPal", mails[0]?.subject ?? "(no mail)");
+    await browser({ stage: "load", token: makeRepayToken(waiting.id) });
+    check(mails.length === 1 && mails[0].text.includes("repay@example.invalid"), "from /repay the guest is looked up from the link", mails[0]?.subject ?? "(no mail)");
+
+    // It is a public address, so what it refuses matters as much.
+    for (const [label, body] of [
+      ["an unknown stage", { stage: "constructor", email: "x1@example.invalid" }],
+      ["a forged /repay link", { stage: "load", token: "forged.token" }],
+      ["something that is not an object", "hello"],
+    ] as [string, unknown][]) {
+      const s = await browser(body);
+      check(s === 200 && mails.length === 0, `${label} -> no mail, same answer`, `HTTP ${s}, ${mails.length} mail(s)`);
+    }
+    await browser({ stage: "load", name: "あ\r\nBcc: x@example.invalid", email: "not an address" });
+    check(
+      mails.length === 1 && !/[\r\n]/.test(mails[0].subject) && !String(mails[0].reply_to).includes("not an"),
+      "a line break in a name, or a bad address, cannot shape the mail",
+      JSON.stringify(mails[0]?.subject),
+    );
+
+    // The cap. Different guests each time, so only the ceiling can stop it.
+    let sent = 0;
+    for (let i = 0; i < 30; i++) {
+      await browser({ stage: "submit", email: `flood${i}@example.invalid`, orderId: `F-${i}` });
+      sent += mails.length;
+    }
+    check(sent > 0 && sent < 20, "a flood of browser reports stops at the hourly cap", `${sent} of 30 mailed`);
+    mails = [];
+    stubReply = onAuthorize(() => refused("INTERNAL_ERROR", 500));
+    await request("aftercap");
+    check(mails.length === 1, "but a hold the server says may exist still gets through", `${mails.length} mail(s)`);
+  } finally {
+    stubReply = null;
+    mailbox = null;
+    delete process.env.RESEND_API_KEY;
+  }
+
+  // The browser side has no DOM to run in here, so its wiring is read.
+  const checkout = await readFile(join(import.meta.dirname, "..", "src", "components", "PaypalCheckout.tsx"), "utf8");
+  check(
+    /onFailure\?\.\("paypal"/.test(checkout) && /onFailure\?\.\("cancel"/.test(checkout) && /onFailure\?\.\("load"/.test(checkout) &&
+      /onFailure=\{reportFailure\}/.test(formSource) && (formSource.match(/reportFailure\("submit"/g) ?? []).length === 2,
+    "the form reports load, PayPal, cancel and submit failures",
+    "PaypalCheckout -> BookingForm -> /api/payment-failed",
   );
 }
 

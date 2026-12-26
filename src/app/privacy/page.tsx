@@ -45,7 +45,7 @@ export const metadata: Metadata = {
   robots: { index: true, follow: true },
 };
 
-const UPDATED = "2026年10月1日";
+const UPDATED = "2026年12月26日";
 
 type Section = { heading: string; body: React.ReactNode };
 
@@ -93,6 +93,9 @@ export default function PrivacyPage() {
           <p className="mt-3">
             このほか、サイトの安定運用のため、送信時のIPアドレスを短時間の連続送信の制限に利用します。
             <strong>IPアドレスをデータベースに保存することはありません。</strong>
+          </p>
+          <p className="mt-3">
+            お支払いの手続きが完了しなかった場合は、原因の確認とご連絡のため、ご入力いただいたお名前・ご連絡先・ご依頼の概要と、ご利用のブラウザの種類が当社にメールで届きます。
           </p>
         </>
       ),
